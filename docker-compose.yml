@@ -1,0 +1,67 @@
+# Secure Vault — Docker Compose
+# Runs the full development stack: app, postgres, minio, bucket init.
+# Usage: docker compose up
+
+services:
+  # ---------- PostgreSQL ----------
+  postgres:
+    image: postgres:17-alpine
+    container_name: sv-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: securevault
+      POSTGRES_PASSWORD: securevault
+      POSTGRES_DB: securevault
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U securevault"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # ---------- MinIO (S3-compatible object storage) ----------
+  minio:
+    image: quay.io/minio/minio:latest
+    container_name: sv-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+      MINIO_API_CORS_ALLOW_ORIGIN: "*"
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # MinIO Console
+    volumes:
+      - miniodata:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # ---------- Bucket Initialization ----------
+  # One-shot container that creates the default bucket if it doesn't exist.
+  createbuckets:
+    image: quay.io/minio/mc:latest
+    container_name: sv-createbuckets
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: /bin/sh
+    command: >
+      -c "
+      mc alias set sv http://minio:9000 minioadmin minioadmin &&
+      mc mb sv/secure-vault --ignore-existing &&
+      mc anonymous set none sv/secure-vault &&
+      echo 'Bucket secure-vault is ready.'
+      "
+
+volumes:
+  pgdata:
+    driver: local
+  miniodata:
+    driver: local

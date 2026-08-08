@@ -1,0 +1,233 @@
+// Secure Vault — Prisma Schema
+// Zero-knowledge data model: no plaintext key material, filenames, or file
+// content is ever stored. The server holds only ciphertext and opaque IDs.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+/// How a DEK is wrapped: with the owner's Master Key, or via RSA for sharing.
+enum WrapAlgo {
+  MK
+  RSA
+}
+
+/// Permission level for a file share.
+enum SharePermission {
+  VIEW
+  DOWNLOAD
+}
+
+// ---------------------------------------------------------------------------
+// User
+// ---------------------------------------------------------------------------
+
+model User {
+  id        String   @id @default(uuid()) @db.Uuid
+  email     String   @unique
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // --- Authentication (zero-knowledge) ---
+  // The server stores an Argon2id hash of a *login verifier* derived
+  // client-side from the passphrase. The passphrase itself never leaves the
+  // browser.
+  loginVerifierHash String @map("login_verifier_hash")
+
+  // --- Key Derivation ---
+  // Random 16-byte salt used with PBKDF2-SHA-256 to derive the KEK from
+  // the passphrase. Stored as hex.
+  kdfSalt String @map("kdf_salt")
+
+  // --- Wrapped Master Key ---
+  // AES-256-GCM key wrapped by KEK. Base64-encoded blob containing IV +
+  // ciphertext.
+  wrappedMasterKey String @map("wrapped_master_key")
+
+  // --- Recovery ---
+  // MK wrapped a second time under a key derived from the recovery code.
+  wrappedMasterKeyByRecovery String @map("wrapped_master_key_by_recovery")
+
+  // --- RSA Sharing Keypair ---
+  // Public key stored in plaintext (JWK JSON). Used by others to wrap DEKs
+  // when sharing files with this user.
+  rsaPublicKey String @map("rsa_public_key") @db.Text
+
+  // Private key encrypted with MK. Base64-encoded blob.
+  encryptedRsaPrivateKey String @map("encrypted_rsa_private_key") @db.Text
+
+  // --- Relations ---
+  sessions    Session[]
+  ownedFiles  FileObject[] @relation("FileOwner")
+  fileKeys    FileKey[]    @relation("FileKeyGrantee")
+  ownedFolders Folder[]
+  shares      Share[]      @relation("ShareGrantee")
+  auditEvents AuditEvent[]
+
+  @@map("users")
+}
+
+// ---------------------------------------------------------------------------
+// Session
+// ---------------------------------------------------------------------------
+
+model Session {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  expiresAt DateTime @map("expires_at")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("sessions")
+}
+
+// ---------------------------------------------------------------------------
+// FileObject
+// ---------------------------------------------------------------------------
+
+model FileObject {
+  id        String    @id @default(uuid()) @db.Uuid
+  ownerId   String    @map("owner_id") @db.Uuid
+  createdAt DateTime  @default(now()) @map("created_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  // Opaque key in the S3 bucket. Never contains the real filename.
+  storageKey String @map("storage_key")
+
+  // Filename, MIME type, and original file size encrypted with the file's
+  // DEK. Base64-encoded blob.
+  encryptedMetadata String @map("encrypted_metadata") @db.Text
+
+  // Length of the ciphertext in bytes (not the plaintext). This leaks the
+  // approximate file size, documented in THREAT_MODEL.md.
+  ciphertextSize BigInt @map("ciphertext_size")
+
+  // Number of 4 MiB chunks.
+  chunkCount Int @map("chunk_count")
+
+  // SHA-256 hash of the entire ciphertext blob. Used for integrity checks
+  // outside of GCM (e.g., verifying the download completed).
+  contentHash String @map("content_hash")
+
+  // Optional folder membership.
+  folderId String? @map("folder_id") @db.Uuid
+
+  // --- Relations ---
+  owner   User        @relation("FileOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  folder  Folder?     @relation(fields: [folderId], references: [id], onDelete: SetNull)
+  fileKeys FileKey[]
+  shares  Share[]
+  auditEvents AuditEvent[]
+
+  @@index([ownerId])
+  @@index([folderId])
+  @@map("file_objects")
+}
+
+// ---------------------------------------------------------------------------
+// FileKey
+// ---------------------------------------------------------------------------
+
+model FileKey {
+  id        String   @id @default(uuid()) @db.Uuid
+  fileId    String   @map("file_id") @db.Uuid
+  granteeId String   @map("grantee_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at")
+
+  // The DEK wrapped with either the owner's MK or the grantee's RSA public
+  // key. Base64-encoded blob.
+  wrappedDek String @map("wrapped_dek") @db.Text
+
+  // Which algorithm was used to wrap the DEK.
+  wrapAlgo WrapAlgo @map("wrap_algo")
+
+  // --- Relations ---
+  file    FileObject @relation(fields: [fileId], references: [id], onDelete: Cascade)
+  grantee User       @relation("FileKeyGrantee", fields: [granteeId], references: [id], onDelete: Cascade)
+
+  @@unique([fileId, granteeId, wrapAlgo])
+  @@index([granteeId])
+  @@map("file_keys")
+}
+
+// ---------------------------------------------------------------------------
+// Folder
+// ---------------------------------------------------------------------------
+
+model Folder {
+  id      String @id @default(uuid()) @db.Uuid
+  ownerId String @map("owner_id") @db.Uuid
+
+  // Folder name encrypted with the owner's MK. Base64-encoded blob.
+  encryptedName String @map("encrypted_name")
+
+  // Self-referential parent for nested folders.
+  parentId String? @map("parent_id") @db.Uuid
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  // --- Relations ---
+  owner    User     @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  parent   Folder?  @relation("FolderTree", fields: [parentId], references: [id], onDelete: SetNull)
+  children Folder[] @relation("FolderTree")
+  files    FileObject[]
+
+  @@index([ownerId])
+  @@index([parentId])
+  @@map("folders")
+}
+
+// ---------------------------------------------------------------------------
+// Share
+// ---------------------------------------------------------------------------
+
+model Share {
+  id        String          @id @default(uuid()) @db.Uuid
+  fileId    String          @map("file_id") @db.Uuid
+  granteeId String          @map("grantee_id") @db.Uuid
+  permission SharePermission
+  expiresAt DateTime?       @map("expires_at")
+  createdAt DateTime        @default(now()) @map("created_at")
+
+  // --- Relations ---
+  file    FileObject @relation(fields: [fileId], references: [id], onDelete: Cascade)
+  grantee User       @relation("ShareGrantee", fields: [granteeId], references: [id], onDelete: Cascade)
+
+  @@unique([fileId, granteeId])
+  @@index([granteeId])
+  @@map("shares")
+}
+
+// ---------------------------------------------------------------------------
+// AuditEvent
+// ---------------------------------------------------------------------------
+
+model AuditEvent {
+  id        String   @id @default(uuid()) @db.Uuid
+  actorId   String   @map("actor_id") @db.Uuid
+  action    String
+  fileId    String?  @map("file_id") @db.Uuid
+  ip        String
+  userAgent String   @map("user_agent")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  // --- Relations ---
+  actor User        @relation(fields: [actorId], references: [id], onDelete: Cascade)
+  file  FileObject? @relation(fields: [fileId], references: [id], onDelete: SetNull)
+
+  @@index([actorId])
+  @@index([fileId])
+  @@index([createdAt])
+  @@map("audit_events")
+}
